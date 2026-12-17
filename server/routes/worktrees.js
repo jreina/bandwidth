@@ -39,10 +39,10 @@ router.post('/open', async (req, res) => {
     return res.status(400).json({ error: 'path is required' });
   }
   try {
-    openInCode(path);
+    await openInCode(path);
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.message === 'Worktree not found' ? 404 : 500).json({ error: err.message });
   }
 });
 
