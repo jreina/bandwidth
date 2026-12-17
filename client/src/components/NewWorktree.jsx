@@ -1,8 +1,15 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 
 export default function NewWorktree({ repos = [], onCreate }) {
   const [open, setOpen] = useState(false);
   const [repoName, setRepoName] = useState(repos[0] || '');
+
+  // Sync default selection once async /api/repos resolves without clobbering user picks
+  useEffect(() => {
+    if (repos.length > 0 && (!repoName || !repos.includes(repoName))) {
+      setRepoName(repos[0]);
+    }
+  }, [repos, repoName]);
   const [branch, setBranch] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);

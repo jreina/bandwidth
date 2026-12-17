@@ -1,4 +1,4 @@
-import { readdir, stat, open, mkdir, writeFile, chmod, unlink, access } from 'fs/promises';
+import { readdir, stat, open, mkdir, writeFile, chmod, unlink, access, realpath } from 'fs/promises';
 import { existsSync } from 'fs';
 import { join, basename, dirname, resolve, sep } from 'path';
 import { fileURLToPath } from 'url';
@@ -182,17 +182,35 @@ async function runningClaudeCwds() {
   return out.split('\n').filter(l => l.startsWith('n')).map(l => l.slice(1));
 }
 
-export async function attachClaudeSessions(worktrees) {
+async function normalizePath(p) {
+  try {
+    return await realpath(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+export async function attachClaudeSessions(worktrees, { projectsDir = PROJECTS_DIR } = {}) {
   const [sessions, running] = await Promise.all([
-    listSessions().catch(() => []),
+    listSessions(projectsDir).catch(() => []),
     runningClaudeCwds().catch(() => [])
   ]);
-  return worktrees.map(wt => {
-    const inside = p => p === wt.path || p.startsWith(wt.path + '/');
-    const claudeSessions = sessions
-      .filter(s => inside(s.cwd))
+
+  // Normalize paths via realpath so symlinks (e.g. /var -> /private/var on macOS) match cleanly
+  const [normSessions, normRunning, normWorktreePaths] = await Promise.all([
+    Promise.all(sessions.map(async s => ({ session: s, normCwd: await normalizePath(s.cwd) }))),
+    Promise.all(running.map(normalizePath)),
+    Promise.all(worktrees.map(wt => normalizePath(wt.path)))
+  ]);
+
+  return worktrees.map((wt, idx) => {
+    const wtNorm = normWorktreePaths[idx];
+    const inside = p => p === wtNorm || p.startsWith(wtNorm + sep);
+    const claudeSessions = normSessions
+      .filter(s => inside(s.normCwd))
+      .map(s => s.session)
       .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt));
-    const claudeRunning = running.some(inside);
+    const claudeRunning = normRunning.some(inside);
     // The process can't be tied to a session id, but the live one is the most recently written
     if (claudeRunning && claudeSessions[0]) claudeSessions[0] = { ...claudeSessions[0], running: true };
     return {

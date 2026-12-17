@@ -1,4 +1,4 @@
-import { useState, useRef, useMemo } from 'react';
+import { useState, useRef, useMemo, useEffect } from 'react';
 import { ageLabel, isSnoozed } from '../inFlight.js';
 import { priorityRank, waitingSince } from '../urgency.js';
 import ClaudeSessions from './ClaudeSessions.jsx';
@@ -76,6 +76,13 @@ export default function WorkItem({
     || pickerOptions[0]?.repoName
     || '';
   const [pickedRepo, setPickedRepo] = useState(defaultPicked);
+
+  // Sync default selection once async /api/repos resolves without clobbering user picks
+  useEffect(() => {
+    if (defaultPicked && (!pickedRepo || !pickerOptions.some(o => o.repoName === pickedRepo))) {
+      setPickedRepo(defaultPicked);
+    }
+  }, [defaultPicked, pickedRepo, pickerOptions]);
 
   const activeWorktree = localWorktree !== undefined ? localWorktree : worktree;
 

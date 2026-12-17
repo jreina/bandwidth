@@ -121,12 +121,16 @@ export default function App() {
   async function handleCreateWorktree(item, override = {}) {
     const repoName = override.repoName || item.repoName;
     const branch = override.branch || item.branch;
+    const prNumber = item.source === 'github-pr' && Number.isInteger(item.number) ? item.number : undefined;
     const res = await fetch('/api/worktrees', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ repoName, branch })
+      body: JSON.stringify({ repoName, branch, ...(prNumber ? { prNumber } : {}) })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { error: data.error || `Failed to create worktree (HTTP ${res.status})`, repoName, branch };
+    }
     if (data.path) {
       setWorktrees(prev => ({
         ...prev,
@@ -171,7 +175,12 @@ export default function App() {
   }
 
   async function handleCompleteCommitment(item) {
-    await fetch(`/api/state/commitments/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+    const res = await fetch(`/api/state/commitments/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setErrors(prev => [...prev, 'Commitments: ' + (data.error || `HTTP ${res.status}`)]);
+      return;
+    }
     setCommitments(prev => prev.filter(c => c.id !== item.id));
     setAnnotations(prev => {
       const next = { ...prev };
@@ -183,11 +192,15 @@ export default function App() {
   async function handleRemoveWorktree(item, override = {}) {
     const repoName = override.repoName || item.repoName;
     const branch = override.branch || item.branch;
-    await fetch('/api/worktrees', {
+    const res = await fetch('/api/worktrees', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ repoName, branch })
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || `Failed to remove worktree (HTTP ${res.status})`);
+    }
     setWorktrees(prev => {
       const next = { ...prev };
       delete next[`${repoName}/${branch}`];
@@ -239,11 +252,16 @@ export default function App() {
     visibleQueued.length + orphanWorktrees.length;
 
   async function handleRemoveOrphan(wt) {
-    await fetch('/api/worktrees', {
+    const res = await fetch('/api/worktrees', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ repoName: wt.repoName, branch: wt.branch })
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setErrors(prev => [...prev, 'Worktrees: ' + (data.error || `HTTP ${res.status}`)]);
+      return;
+    }
     setWorktrees(prev => {
       const next = { ...prev };
       delete next[wt.key];
@@ -252,11 +270,15 @@ export default function App() {
   }
 
   async function handleOpenOrphan(wt) {
-    await fetch('/api/worktrees/open', {
+    const res = await fetch('/api/worktrees/open', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: wt.path })
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setErrors(prev => [...prev, 'Worktrees: ' + (data.error || `HTTP ${res.status}`)]);
+    }
   }
 
   return (

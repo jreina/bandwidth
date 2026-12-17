@@ -127,17 +127,34 @@ export async function listAllWorktrees() {
   return mapLimit(added, GIT_CONCURRENCY, async wt => ({ ...wt, ...(await getWorktreeActivity(wt.path)) }));
 }
 
+// Parses `git status --porcelain -z` output into unquoted file paths.
+// In -z format, renames/copies (X or Y is R/C) emit two NUL-separated tokens:
+// "XY newpath\0oldpath\0" — skip the second token so files aren't double-counted.
+export function parsePorcelainZ(output) {
+  if (!output) return [];
+  const tokens = output.split('\0');
+  const files = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const x = entry[0];
+    const y = entry[1];
+    files.push(entry.slice(3));
+    if (x === 'R' || x === 'C' || y === 'R' || y === 'C') i++;
+  }
+  return files;
+}
+
 // Signals for "is this work in progress?": uncommitted changes, when they were
 // last edited, and when the branch was last committed to.
 async function getWorktreeActivity(worktreePath) {
   if (!(await pathExists(worktreePath))) return { dirtyCount: 0, lastCommitAt: null, lastEditAt: null };
   const git = simpleGit(worktreePath);
   const [status, lastCommit] = await Promise.all([
-    git.raw(['status', '--porcelain']).catch(() => ''),
+    git.raw(['status', '--porcelain', '-z']).catch(() => ''),
     git.raw(['log', '-1', '--format=%cI']).catch(() => '')
   ]);
-  // Porcelain lines are "XY path" or "XY old -> new" for renames
-  const changed = status.split('\n').filter(Boolean).map(l => l.slice(3).split(' -> ').pop());
+  const changed = parsePorcelainZ(status);
   let lastEditMs = 0;
   for (const file of changed) {
     try {
@@ -163,7 +180,7 @@ export async function listWorktrees(repoName) {
   }
 }
 
-export async function createWorktree(repoName, branch) {
+export async function createWorktree(repoName, branch, { prNumber } = {}) {
   const repoPath = await getRepoPath(repoName);
   const git = simpleGit(repoPath);
   await assertValidBranch(branch, git);
@@ -182,7 +199,19 @@ export async function createWorktree(repoName, branch) {
   } else if (hasRemote) {
     await git.raw(['worktree', 'add', '--track', '-b', branch, worktreePath, `origin/${branch}`]);
   } else {
-    await git.raw(['worktree', 'add', '-b', branch, worktreePath]);
+    // Fork PRs don't have a branch under origin/{branch}; fetch refs/pull/{n}/head
+    let fetchedPrHead = false;
+    if (Number.isInteger(prNumber) && prNumber > 0) {
+      try {
+        await git.raw(['fetch', '--no-tags', 'origin', `refs/pull/${prNumber}/head`]);
+        fetchedPrHead = true;
+      } catch {}
+    }
+    if (fetchedPrHead) {
+      await git.raw(['worktree', 'add', '-b', branch, worktreePath, 'FETCH_HEAD']);
+    } else {
+      await git.raw(['worktree', 'add', '-b', branch, worktreePath]);
+    }
   }
   branchesCache.invalidate();
   return worktreePath;
