@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useMemo } from 'react';
 import { ageLabel, isSnoozed } from '../inFlight.js';
 import { priorityRank, waitingSince } from '../urgency.js';
 import ClaudeSessions from './ClaudeSessions.jsx';
@@ -61,6 +61,7 @@ export default function WorkItem({
   const note = annotation?.note || '';
   const pinned = !!annotation?.pinned;
   const snoozed = isSnoozed(annotation);
+  const snoozeChoices = useMemo(() => (snoozed ? [] : snoozeOptions()), [snoozed]);
   const [err, setErr] = useState(null);
   const [localWorktree, setLocalWorktree] = useState(undefined);
 
@@ -245,7 +246,7 @@ export default function WorkItem({
               aria-label="Snooze"
             >
               <option value="">Snooze…</option>
-              {snoozeOptions().map(o => <option key={o.label} value={o.until}>{o.label}</option>)}
+              {snoozeChoices.map(o => <option key={o.label} value={o.until}>{o.label}</option>)}
             </select>
           )}
           {!editingNote && (

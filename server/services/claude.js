@@ -1,11 +1,12 @@
-import { readdir, stat, open, mkdir, writeFile, chmod, unlink } from 'fs/promises';
+import { readdir, stat, open, mkdir, writeFile, chmod, unlink, access } from 'fs/promises';
 import { existsSync } from 'fs';
-import { join, basename, dirname, resolve } from 'path';
+import { join, basename, dirname, resolve, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { homedir } from 'os';
 import { execFile, spawn } from 'child_process';
 import { listWorktreePaths } from './git.js';
 import { buildTaskBrief, sessionName } from './taskBrief.js';
+import { mapLimit } from './asyncUtils.js';
 
 // Claude Code writes one JSONL transcript per session under
 // ~/.claude/projects/{encoded-cwd}/{sessionId}.jsonl. Each entry carries the cwd,
@@ -24,14 +25,30 @@ const BRIEF_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 // Briefs live next to the personal state file (gitignored), not in the worktree
 const BRIEFS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../data/briefs');
 
+const SESSION_READ_CONCURRENCY = 12;
+const EXEC_TIMEOUT_MS = 5_000;
 const cache = new Map(); // file → { mtimeMs, size, session }
 
-async function readRange(file, start, length) {
+export function getSessionCacheSize() {
+  return cache.size;
+}
+
+async function readHeadAndTail(file, size) {
   const fh = await open(file, 'r');
   try {
-    const buf = Buffer.alloc(length);
-    const { bytesRead } = await fh.read(buf, 0, length, start);
-    return buf.toString('utf8', 0, bytesRead);
+    const headLen = Math.min(size, HEAD_BYTES);
+    const headBuf = Buffer.allocUnsafe(headLen);
+    const { bytesRead: headRead } = await fh.read(headBuf, 0, headLen, 0);
+    const headText = headBuf.toString('utf8', 0, headRead);
+
+    const tailStart = Math.max(0, size - TAIL_BYTES);
+    if (size <= HEAD_BYTES) {
+      return { headText, tailText: headText, tailStart: 0 };
+    }
+    const tailLen = size - tailStart;
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    const { bytesRead: tailRead } = await fh.read(tailBuf, 0, tailLen, tailStart);
+    return { headText, tailText: tailBuf.toString('utf8', 0, tailRead), tailStart };
   } finally {
     await fh.close();
   }
@@ -69,9 +86,7 @@ async function readSession(file) {
   const cached = cache.get(file);
   if (cached && cached.mtimeMs === mtimeMs && cached.size === size) return cached.session;
 
-  const headText = await readRange(file, 0, Math.min(size, HEAD_BYTES));
-  const tailStart = Math.max(0, size - TAIL_BYTES);
-  const tailText = size <= HEAD_BYTES ? headText : await readRange(file, tailStart, size - tailStart);
+  const { headText, tailText, tailStart } = await readHeadAndTail(file, size);
   const head = parseLines(headText, { dropLast: size > HEAD_BYTES });
   const tail = parseLines(tailText, { dropFirst: tailStart > 0 });
 
@@ -100,24 +115,58 @@ async function readSession(file) {
   return session;
 }
 
-export async function listSessions() {
-  if (!existsSync(PROJECTS_DIR)) return [];
-  const projects = await readdir(PROJECTS_DIR, { withFileTypes: true });
-  const files = (await Promise.all(projects.filter(p => p.isDirectory()).map(async p => {
-    const dir = join(PROJECTS_DIR, p.name);
+export async function listSessions(projectsDir = PROJECTS_DIR) {
+  let projects;
+  try {
+    projects = await readdir(projectsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const files = (await mapLimit(projects.filter(p => p.isDirectory()), SESSION_READ_CONCURRENCY, async p => {
+    const dir = join(projectsDir, p.name);
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
     return entries
       .filter(e => e.isFile() && e.name.endsWith('.jsonl') && SESSION_ID_RE.test(basename(e.name, '.jsonl')))
       .map(e => join(dir, e.name));
-  }))).flat();
-  const sessions = await Promise.all(files.map(f => readSession(f).catch(() => null)));
+  })).flat();
+
+  // Evict cache entries under projectsDir for transcripts that were deleted
+  const present = new Set(files);
+  const prefix = resolve(projectsDir) + sep;
+  for (const cachedFile of cache.keys()) {
+    if (cachedFile.startsWith(prefix) && !present.has(cachedFile)) {
+      cache.delete(cachedFile);
+    }
+  }
+
+  const sessions = await mapLimit(files, SESSION_READ_CONCURRENCY, f => readSession(f).catch(() => null));
   return sessions.filter(Boolean);
+}
+
+export async function findSessionById(sessionId, projectsDir = PROJECTS_DIR) {
+  if (!SESSION_ID_RE.test(sessionId)) return null;
+  let projects;
+  try {
+    projects = await readdir(projectsDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const filename = `${sessionId}.jsonl`;
+  for (const p of projects) {
+    if (!p.isDirectory()) continue;
+    const candidate = join(projectsDir, p.name, filename);
+    try {
+      await access(candidate);
+      return await readSession(candidate);
+    } catch {}
+  }
+  return null;
 }
 
 function execOutput(cmd, args) {
   // lsof exits 1 when any pid has vanished but still prints the rest, so keep stdout on failure
   return new Promise(resolve => {
-    execFile(cmd, args, (_err, stdout) => resolve(stdout || ''));
+    execFile(cmd, args, { timeout: EXEC_TIMEOUT_MS }, (_err, stdout) => resolve(stdout || ''));
   });
 }
 
@@ -185,7 +234,7 @@ function openInTerminal(command, title) {
 // Opens a new Terminal.app window resuming the session in its original directory
 export async function resumeSession(sessionId) {
   if (!SESSION_ID_RE.test(sessionId)) throw new Error('Invalid session id');
-  const session = (await listSessions()).find(s => s.id === sessionId);
+  const session = await findSessionById(sessionId);
   if (!session) throw new Error('Session not found');
   if (!existsSync(session.cwd)) throw new Error(`Directory no longer exists: ${session.cwd}`);
   openInTerminal(session.resumeCommand, session.title);
