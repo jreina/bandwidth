@@ -21,15 +21,16 @@ router.get('/:repoName', async (req, res) => {
 });
 
 router.post('/', async (req, res) => {
-  const { repoName, branch } = req.body;
+  const { repoName, branch, prNumber } = req.body;
   if (!repoName || !branch) {
     return res.status(400).json({ error: 'repoName and branch are required' });
   }
+  const validPrNumber = Number.isInteger(prNumber) && prNumber > 0 ? prNumber : undefined;
   try {
-    const path = await createWorktree(repoName, branch);
+    const path = await createWorktree(repoName, branch, { prNumber: validPrNumber });
     res.json({ path });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.message.startsWith('Invalid ') ? 400 : 500).json({ error: err.message });
   }
 });
 
@@ -39,10 +40,10 @@ router.post('/open', async (req, res) => {
     return res.status(400).json({ error: 'path is required' });
   }
   try {
-    openInCode(path);
+    await openInCode(path);
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.message === 'Worktree not found' ? 404 : 500).json({ error: err.message });
   }
 });
 

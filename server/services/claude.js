@@ -1,11 +1,12 @@
-import { readdir, stat, open, mkdir, writeFile } from 'fs/promises';
+import { readdir, stat, open, mkdir, writeFile, chmod, unlink, access, realpath } from 'fs/promises';
 import { existsSync } from 'fs';
-import { join, basename, dirname, resolve } from 'path';
+import { join, basename, dirname, resolve, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { homedir } from 'os';
 import { execFile, spawn } from 'child_process';
-import { listAllWorktrees } from './git.js';
+import { listWorktreePaths } from './git.js';
 import { buildTaskBrief, sessionName } from './taskBrief.js';
+import { mapLimit } from './asyncUtils.js';
 
 // Claude Code writes one JSONL transcript per session under
 // ~/.claude/projects/{encoded-cwd}/{sessionId}.jsonl. Each entry carries the cwd,
@@ -17,18 +18,37 @@ const HEAD_BYTES = 64 * 1024;
 const TAIL_BYTES = 256 * 1024;
 const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const JIRA_KEY_RE = /^[A-Z][A-Z0-9_]*-\d+$/;
-const GITHUB_REPO_RE = /^[\w.-]+\/[\w.-]+$/;
+const GITHUB_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const GITHUB_REPO_SEG_RE = /^[A-Za-z0-9._-]+$/;
+const VALID_ROLES = new Set(['author', 'reviewer']);
+const BRIEF_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 // Briefs live next to the personal state file (gitignored), not in the worktree
 const BRIEFS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../data/briefs');
 
+const SESSION_READ_CONCURRENCY = 12;
+const EXEC_TIMEOUT_MS = 5_000;
 const cache = new Map(); // file → { mtimeMs, size, session }
 
-async function readRange(file, start, length) {
+export function getSessionCacheSize() {
+  return cache.size;
+}
+
+async function readHeadAndTail(file, size) {
   const fh = await open(file, 'r');
   try {
-    const buf = Buffer.alloc(length);
-    const { bytesRead } = await fh.read(buf, 0, length, start);
-    return buf.toString('utf8', 0, bytesRead);
+    const headLen = Math.min(size, HEAD_BYTES);
+    const headBuf = Buffer.allocUnsafe(headLen);
+    const { bytesRead: headRead } = await fh.read(headBuf, 0, headLen, 0);
+    const headText = headBuf.toString('utf8', 0, headRead);
+
+    const tailStart = Math.max(0, size - TAIL_BYTES);
+    if (size <= HEAD_BYTES) {
+      return { headText, tailText: headText, tailStart: 0 };
+    }
+    const tailLen = size - tailStart;
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    const { bytesRead: tailRead } = await fh.read(tailBuf, 0, tailLen, tailStart);
+    return { headText, tailText: tailBuf.toString('utf8', 0, tailRead), tailStart };
   } finally {
     await fh.close();
   }
@@ -66,9 +86,7 @@ async function readSession(file) {
   const cached = cache.get(file);
   if (cached && cached.mtimeMs === mtimeMs && cached.size === size) return cached.session;
 
-  const headText = await readRange(file, 0, Math.min(size, HEAD_BYTES));
-  const tailStart = Math.max(0, size - TAIL_BYTES);
-  const tailText = size <= HEAD_BYTES ? headText : await readRange(file, tailStart, size - tailStart);
+  const { headText, tailText, tailStart } = await readHeadAndTail(file, size);
   const head = parseLines(headText, { dropLast: size > HEAD_BYTES });
   const tail = parseLines(tailText, { dropFirst: tailStart > 0 });
 
@@ -82,6 +100,7 @@ async function readSession(file) {
   const firstPrompt = head.map(promptText).find(Boolean) ?? null;
 
   const id = basename(file, '.jsonl');
+  if (!SESSION_ID_RE.test(id)) return null;
   const title = customTitle || aiTitle || firstPrompt;
   // Sessions with nothing typed in them (e.g. just /login) aren't worth listing
   const session = cwd && title ? {
@@ -90,28 +109,64 @@ async function readSession(file) {
     title,
     lastPrompt: lastPrompt ?? firstPrompt,
     lastActiveAt: new Date(mtimeMs).toISOString(),
-    resumeCommand: `cd ${shellQuote(cwd)} && claude --resume ${id}`
+    resumeCommand: `cd ${shellQuote(cwd)} && claude --resume ${shellQuote(id)}`
   } : null;
   cache.set(file, { mtimeMs, size, session });
   return session;
 }
 
-export async function listSessions() {
-  if (!existsSync(PROJECTS_DIR)) return [];
-  const projects = await readdir(PROJECTS_DIR, { withFileTypes: true });
-  const files = (await Promise.all(projects.filter(p => p.isDirectory()).map(async p => {
-    const dir = join(PROJECTS_DIR, p.name);
+export async function listSessions(projectsDir = PROJECTS_DIR) {
+  let projects;
+  try {
+    projects = await readdir(projectsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const files = (await mapLimit(projects.filter(p => p.isDirectory()), SESSION_READ_CONCURRENCY, async p => {
+    const dir = join(projectsDir, p.name);
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-    return entries.filter(e => e.isFile() && e.name.endsWith('.jsonl')).map(e => join(dir, e.name));
-  }))).flat();
-  const sessions = await Promise.all(files.map(f => readSession(f).catch(() => null)));
+    return entries
+      .filter(e => e.isFile() && e.name.endsWith('.jsonl') && SESSION_ID_RE.test(basename(e.name, '.jsonl')))
+      .map(e => join(dir, e.name));
+  })).flat();
+
+  // Evict cache entries under projectsDir for transcripts that were deleted
+  const present = new Set(files);
+  const prefix = resolve(projectsDir) + sep;
+  for (const cachedFile of cache.keys()) {
+    if (cachedFile.startsWith(prefix) && !present.has(cachedFile)) {
+      cache.delete(cachedFile);
+    }
+  }
+
+  const sessions = await mapLimit(files, SESSION_READ_CONCURRENCY, f => readSession(f).catch(() => null));
   return sessions.filter(Boolean);
+}
+
+export async function findSessionById(sessionId, projectsDir = PROJECTS_DIR) {
+  if (!SESSION_ID_RE.test(sessionId)) return null;
+  let projects;
+  try {
+    projects = await readdir(projectsDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const filename = `${sessionId}.jsonl`;
+  for (const p of projects) {
+    if (!p.isDirectory()) continue;
+    const candidate = join(projectsDir, p.name, filename);
+    try {
+      await access(candidate);
+      return await readSession(candidate);
+    } catch {}
+  }
+  return null;
 }
 
 function execOutput(cmd, args) {
   // lsof exits 1 when any pid has vanished but still prints the rest, so keep stdout on failure
   return new Promise(resolve => {
-    execFile(cmd, args, (_err, stdout) => resolve(stdout || ''));
+    execFile(cmd, args, { timeout: EXEC_TIMEOUT_MS }, (_err, stdout) => resolve(stdout || ''));
   });
 }
 
@@ -127,17 +182,35 @@ async function runningClaudeCwds() {
   return out.split('\n').filter(l => l.startsWith('n')).map(l => l.slice(1));
 }
 
-export async function attachClaudeSessions(worktrees) {
+async function normalizePath(p) {
+  try {
+    return await realpath(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+export async function attachClaudeSessions(worktrees, { projectsDir = PROJECTS_DIR } = {}) {
   const [sessions, running] = await Promise.all([
-    listSessions().catch(() => []),
+    listSessions(projectsDir).catch(() => []),
     runningClaudeCwds().catch(() => [])
   ]);
-  return worktrees.map(wt => {
-    const inside = p => p === wt.path || p.startsWith(wt.path + '/');
-    const claudeSessions = sessions
-      .filter(s => inside(s.cwd))
+
+  // Normalize paths via realpath so symlinks (e.g. /var -> /private/var on macOS) match cleanly
+  const [normSessions, normRunning, normWorktreePaths] = await Promise.all([
+    Promise.all(sessions.map(async s => ({ session: s, normCwd: await normalizePath(s.cwd) }))),
+    Promise.all(running.map(normalizePath)),
+    Promise.all(worktrees.map(wt => normalizePath(wt.path)))
+  ]);
+
+  return worktrees.map((wt, idx) => {
+    const wtNorm = normWorktreePaths[idx];
+    const inside = p => p === wtNorm || p.startsWith(wtNorm + sep);
+    const claudeSessions = normSessions
+      .filter(s => inside(s.normCwd))
+      .map(s => s.session)
       .sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt));
-    const claudeRunning = running.some(inside);
+    const claudeRunning = normRunning.some(inside);
     // The process can't be tied to a session id, but the live one is the most recently written
     if (claudeRunning && claudeSessions[0]) claudeSessions[0] = { ...claudeSessions[0], running: true };
     return {
@@ -179,22 +252,66 @@ function openInTerminal(command, title) {
 // Opens a new Terminal.app window resuming the session in its original directory
 export async function resumeSession(sessionId) {
   if (!SESSION_ID_RE.test(sessionId)) throw new Error('Invalid session id');
-  const session = (await listSessions()).find(s => s.id === sessionId);
+  const session = await findSessionById(sessionId);
   if (!session) throw new Error('Session not found');
   if (!existsSync(session.cwd)) throw new Error(`Directory no longer exists: ${session.cwd}`);
   openInTerminal(session.resumeCommand, session.title);
 }
 
-function validateItem(item) {
-  if (item?.source === 'jira') {
+function isValidGitHubRepo(repo) {
+  if (typeof repo !== 'string') return false;
+  const parts = repo.split('/');
+  if (parts.length !== 2) return false;
+  const [owner, name] = parts;
+  if (!GITHUB_OWNER_RE.test(owner)) return false;
+  if (!GITHUB_REPO_SEG_RE.test(name) || name === '.' || name === '..' || name.startsWith('-')) return false;
+  return true;
+}
+
+export function validateItem(item) {
+  if (!item || typeof item !== 'object') throw new Error('Invalid item');
+  if (item.source === 'jira') {
     if (!JIRA_KEY_RE.test(item.key ?? '')) throw new Error('Invalid Jira key');
-  } else if (item?.source === 'github-pr' || item?.source === 'github-issue') {
-    if (!GITHUB_REPO_RE.test(item.repo ?? '') || !Number.isInteger(item.number)) {
+  } else if (item.source === 'github-pr' || item.source === 'github-issue') {
+    if (!isValidGitHubRepo(item.repo) || !Number.isInteger(item.number) || item.number <= 0) {
       throw new Error('Invalid GitHub repo or number');
     }
   } else {
-    throw new Error(`Can't assign a ${item?.source ?? 'unknown'} item to Claude`);
+    throw new Error(`Can't assign a ${item.source ?? 'unknown'} item to Claude`);
   }
+
+  if (item.role != null && !VALID_ROLES.has(item.role)) {
+    throw new Error('Invalid role');
+  }
+  if (item.url != null && item.url !== '') {
+    let parsed;
+    try { parsed = new URL(item.url); } catch { throw new Error('Invalid URL'); }
+    if (parsed.protocol !== 'https:' || /[\r\n]/.test(item.url)) {
+      throw new Error('Invalid URL');
+    }
+  }
+  if (item.title != null && typeof item.title !== 'string') {
+    throw new Error('Invalid title');
+  }
+}
+
+export async function pruneOldBriefs(dir = BRIEFS_DIR, maxAgeMs = BRIEF_MAX_AGE_MS) {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const cutoff = Date.now() - maxAgeMs;
+  await Promise.all(entries
+    .filter(e => e.isFile() && e.name.endsWith('.md'))
+    .map(async e => {
+      const full = join(dir, e.name);
+      try {
+        const { mtimeMs } = await stat(full);
+        if (mtimeMs < cutoff) await unlink(full);
+      } catch {}
+    }));
 }
 
 // Starts an interactive Claude session in the item's worktree, seeded with a
@@ -202,17 +319,28 @@ function validateItem(item) {
 // permission mode applies.
 export async function assignToClaude(item, worktreePath) {
   validateItem(item);
-  const worktree = (await listAllWorktrees()).find(wt => wt.path === worktreePath);
+  const worktree = (await listWorktreePaths()).find(wt => wt.path === worktreePath);
   if (!worktree) throw new Error('Worktree not found');
 
-  const brief = await buildTaskBrief(item, worktree);
-  await mkdir(BRIEFS_DIR, { recursive: true });
-  const slug = (item.key || `${item.repo}-${item.number}`).replace(/[^\w.-]+/g, '-');
+  const sanitizedItem = {
+    ...item,
+    title: (item.title ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 300),
+    url: item.url || ''
+  };
+
+  const brief = await buildTaskBrief(sanitizedItem, worktree);
+  await mkdir(dirname(BRIEFS_DIR), { recursive: true, mode: 0o700 });
+  await chmod(dirname(BRIEFS_DIR), 0o700).catch(() => {});
+  await mkdir(BRIEFS_DIR, { recursive: true, mode: 0o700 });
+  await chmod(BRIEFS_DIR, 0o700).catch(() => {});
+  const slug = (sanitizedItem.key || `${sanitizedItem.repo}-${sanitizedItem.number}`).replace(/[^\w.-]+/g, '-');
   const briefPath = join(BRIEFS_DIR, `${new Date().toISOString().replace(/[:.]/g, '-')}-${slug}.md`);
-  await writeFile(briefPath, brief);
+  await writeFile(briefPath, brief, { mode: 0o600 });
+  await chmod(briefPath, 0o600).catch(() => {});
+  pruneOldBriefs(BRIEFS_DIR).catch(() => {});
 
   // The brief is read via $(cat …) so its contents never pass through quoting
-  const name = sessionName(item);
+  const name = sessionName(sanitizedItem);
   openInTerminal(
     `cd ${shellQuote(worktree.path)} && claude -n ${shellQuote(name)} "$(cat ${shellQuote(briefPath)})"`,
     name

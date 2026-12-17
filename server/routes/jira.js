@@ -5,16 +5,16 @@ const router = Router();
 
 router.get('/items', async (req, res) => {
   try {
-    res.json(await getJiraItems());
+    res.json(await getJiraItems({ fresh: req.query.fresh === '1' }));
   } catch (err) {
     console.error('Jira route error:', err.message);
-    res.status(500).json({ error: err.message });
+    res.status(502).json({ error: err.message });
   }
 });
 
 router.get('/boards', async (req, res) => {
   try {
-    res.json(await getJiraBoards());
+    res.json(await getJiraBoards({ fresh: req.query.fresh === '1' }));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -22,7 +22,7 @@ router.get('/boards', async (req, res) => {
 
 router.get('/projects/:key/issuetypes', async (req, res) => {
   try {
-    res.json(await getJiraIssueTypes(req.params.key));
+    res.json(await getJiraIssueTypes(req.params.key, { fresh: req.query.fresh === '1' }));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }

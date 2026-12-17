@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import './App.css';
 import WorkCategory from './components/WorkCategory.jsx';
 import NewWorktree from './components/NewWorktree.jsx';
@@ -29,6 +29,7 @@ export default function App() {
   const [commitments, setCommitments] = useState([]);
   const [query, setQuery] = useState('');
   const searchRef = useRef(null);
+  const fetchSeqRef = useRef(0);
 
   // "/" jumps to search from anywhere that isn't already a text field
   useEffect(() => {
@@ -54,17 +55,29 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  const fetchAll = useCallback(async () => {
+  const fetchAll = useCallback(async ({ fresh = false } = {}) => {
+    const seq = ++fetchSeqRef.current;
+    const qs = fresh ? '?fresh=1' : '';
     setRefreshing(true);
     const errs = [];
 
-    const [githubRes, jiraRes, stateRes] = await Promise.allSettled([
-      fetch('/api/github/items').then(r => r.json()),
-      fetch('/api/jira/items').then(r => r.json()),
-      fetch('/api/state').then(r => r.json())
+    const fetchJson = async url => {
+      const r = await fetch(url);
+      const data = await r.json().catch(() => null);
+      if (!r.ok) throw new Error(data?.error || `HTTP ${r.status}`);
+      return data;
+    };
+
+    const [githubRes, jiraRes, stateRes, worktreesRes] = await Promise.allSettled([
+      fetchJson(`/api/github/items${qs}`),
+      fetchJson(`/api/jira/items${qs}`),
+      fetchJson('/api/state'),
+      fetchJson('/api/worktrees')
     ]);
 
-    if (stateRes.status === 'fulfilled' && !stateRes.value.error) {
+    if (seq !== fetchSeqRef.current) return;
+
+    if (stateRes.status === 'fulfilled' && !stateRes.value?.error) {
       setAnnotations(stateRes.value.annotations || {});
       setCommitments(stateRes.value.commitments || []);
     } else {
@@ -79,24 +92,28 @@ export default function App() {
       ? jiraRes.value
       : (errs.push('Jira: ' + (jiraRes.reason?.message || 'failed')), []);
 
-    const allItems = [...githubItems, ...jiraItems];
-    setItems(allItems);
+    setItems([...githubItems, ...jiraItems]);
     setErrors(errs);
 
-    // Fetch all worktrees across all repos in one call
     const wtMap = {};
-    try {
-      const res = await fetch('/api/worktrees');
-      if (res.ok) {
-        const wts = await res.json();
-        for (const wt of wts) {
-          if (wt.branch && wt.repoName) wtMap[`${wt.repoName}/${wt.branch}`] = wt;
-        }
+    if (worktreesRes.status === 'fulfilled' && Array.isArray(worktreesRes.value)) {
+      for (const wt of worktreesRes.value) {
+        if (wt.branch && wt.repoName) wtMap[`${wt.repoName}/${wt.branch}`] = wt;
       }
-    } catch {}
+    }
     setWorktrees(wtMap);
     setLoading(false);
     setRefreshing(false);
+  }, []);
+
+  const refreshJiraOnly = useCallback(async () => {
+    try {
+      const r = await fetch('/api/jira/items?fresh=1');
+      const jiraItems = await r.json();
+      if (r.ok && Array.isArray(jiraItems)) {
+        setItems(prev => [...prev.filter(i => i.source !== 'jira'), ...jiraItems]);
+      }
+    } catch {}
   }, []);
 
   useEffect(() => { fetchAll(); }, [fetchAll]);
@@ -104,12 +121,16 @@ export default function App() {
   async function handleCreateWorktree(item, override = {}) {
     const repoName = override.repoName || item.repoName;
     const branch = override.branch || item.branch;
+    const prNumber = item.source === 'github-pr' && Number.isInteger(item.number) ? item.number : undefined;
     const res = await fetch('/api/worktrees', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ repoName, branch })
+      body: JSON.stringify({ repoName, branch, ...(prNumber ? { prNumber } : {}) })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { error: data.error || `Failed to create worktree (HTTP ${res.status})`, repoName, branch };
+    }
     if (data.path) {
       setWorktrees(prev => ({
         ...prev,
@@ -154,7 +175,12 @@ export default function App() {
   }
 
   async function handleCompleteCommitment(item) {
-    await fetch(`/api/state/commitments/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+    const res = await fetch(`/api/state/commitments/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setErrors(prev => [...prev, 'Commitments: ' + (data.error || `HTTP ${res.status}`)]);
+      return;
+    }
     setCommitments(prev => prev.filter(c => c.id !== item.id));
     setAnnotations(prev => {
       const next = { ...prev };
@@ -166,11 +192,15 @@ export default function App() {
   async function handleRemoveWorktree(item, override = {}) {
     const repoName = override.repoName || item.repoName;
     const branch = override.branch || item.branch;
-    await fetch('/api/worktrees', {
+    const res = await fetch('/api/worktrees', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ repoName, branch })
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || `Failed to remove worktree (HTTP ${res.status})`);
+    }
     setWorktrees(prev => {
       const next = { ...prev };
       delete next[`${repoName}/${branch}`];
@@ -178,13 +208,25 @@ export default function App() {
     });
   }
 
-  const categories = spotlightProject
-    ? [...BASE_CATEGORIES, { id: spotlightProject.toLowerCase(), label: spotlightProject, color: '#f97316' }]
-    : BASE_CATEGORIES;
+  const categories = useMemo(() => (
+    spotlightProject
+      ? [...BASE_CATEGORIES, { id: spotlightProject.toLowerCase(), label: spotlightProject, color: '#f97316' }]
+      : BASE_CATEGORIES
+  ), [spotlightProject]);
 
   // In-flight work is pulled out of the categories into its own lane
-  const inFlight = buildInFlight(items, worktrees, { annotations, commitments });
-  const queuedItems = items.filter(i => !inFlight.itemIds.has(i.id)).sort(byUrgency);
+  const inFlight = useMemo(
+    () => buildInFlight(items, worktrees, { annotations, commitments }),
+    [items, worktrees, annotations, commitments]
+  );
+  const queuedItems = useMemo(
+    () => items.filter(i => !inFlight.itemIds.has(i.id)).sort(byUrgency),
+    [items, inFlight]
+  );
+  const activeKeys = useMemo(
+    () => new Set(items.filter(i => i.repoName && i.branch).map(i => `${i.repoName}/${i.branch}`)),
+    [items]
+  );
 
   // Search narrows every section but doesn't change what counts as in flight
   const terms = parseQuery(query);
@@ -202,9 +244,6 @@ export default function App() {
   }));
 
   // Orphan worktrees: on disk but no active item references them
-  const activeKeys = new Set(
-    items.filter(i => i.repoName && i.branch).map(i => `${i.repoName}/${i.branch}`)
-  );
   const orphanWorktrees = Object.entries(worktrees)
     .filter(([key]) => !activeKeys.has(key) && !inFlight.worktreeKeys.has(key))
     .map(([key, wt]) => ({ key, ...wt }))
@@ -213,11 +252,16 @@ export default function App() {
     visibleQueued.length + orphanWorktrees.length;
 
   async function handleRemoveOrphan(wt) {
-    await fetch('/api/worktrees', {
+    const res = await fetch('/api/worktrees', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ repoName: wt.repoName, branch: wt.branch })
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setErrors(prev => [...prev, 'Worktrees: ' + (data.error || `HTTP ${res.status}`)]);
+      return;
+    }
     setWorktrees(prev => {
       const next = { ...prev };
       delete next[wt.key];
@@ -226,11 +270,15 @@ export default function App() {
   }
 
   async function handleOpenOrphan(wt) {
-    await fetch('/api/worktrees/open', {
+    const res = await fetch('/api/worktrees/open', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: wt.path })
     });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setErrors(prev => [...prev, 'Worktrees: ' + (data.error || `HTTP ${res.status}`)]);
+    }
   }
 
   return (
@@ -261,7 +309,7 @@ export default function App() {
           </div>
           <button
             className="refresh-btn"
-            onClick={fetchAll}
+            onClick={() => fetchAll({ fresh: true })}
             disabled={refreshing}
             title="Refresh"
             aria-label="Refresh"
@@ -295,7 +343,7 @@ export default function App() {
               onRemoveWorktree={handleRemoveWorktree}
             />
             <NewWorktree repos={repos} onCreate={handleCreateAdHocWorktree} />
-            <NewJiraIssue onCreated={fetchAll} />
+            <NewJiraIssue onCreated={refreshJiraOnly} />
             <div className="categories-grid">
               {grouped.map(cat => (
                 <WorkCategory

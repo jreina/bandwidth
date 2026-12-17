@@ -1,8 +1,8 @@
 import express from 'express';
-import cors from 'cors';
 import { config } from 'dotenv';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
+import { localOnly } from './middleware/localOnly.js';
 import githubRoutes from './routes/github.js';
 import jiraRoutes from './routes/jira.js';
 import worktreeRoutes from './routes/worktrees.js';
@@ -14,9 +14,10 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 config({ path: resolve(__dirname, '../.env') });
 
 const app = express();
+const HOST = process.env.HOST || '127.0.0.1';
 const PORT = process.env.PORT || 3001;
 
-app.use(cors());
+app.use(localOnly);
 app.use(express.json());
 
 app.get('/api/health', (_, res) => res.json({ ok: true }));
@@ -30,6 +31,6 @@ app.use('/api/repos', repoRoutes);
 app.use('/api/state', stateRoutes);
 app.use('/api/claude', claudeRoutes);
 
-app.listen(PORT, () => {
-  console.log(`bandwidth server → http://localhost:${PORT}`);
+app.listen(PORT, HOST, () => {
+  console.log(`bandwidth server → http://${HOST}:${PORT}`);
 });

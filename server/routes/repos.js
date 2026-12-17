@@ -3,9 +3,9 @@ import { listLocalRepos } from '../services/git.js';
 
 const router = Router();
 
-router.get('/', (_req, res) => {
+router.get('/', async (_req, res) => {
   try {
-    res.json(listLocalRepos());
+    res.json(await listLocalRepos());
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

@@ -1,4 +1,10 @@
 import { listAllBranchesAcrossRepos } from './git.js';
+import { createTtlCache } from './asyncUtils.js';
+
+const JIRA_TIMEOUT_MS = 15_000;
+const itemsCache = createTtlCache(20_000);
+const boardsCache = createTtlCache(10 * 60_000);
+const issueTypesCache = createTtlCache(10 * 60_000);
 
 function slugify(s) {
   return (s || '')
@@ -56,7 +62,8 @@ async function jiraFetch(path, { method = 'GET', body } = {}) {
       Accept: 'application/json',
       ...(body && { 'Content-Type': 'application/json' })
     },
-    body: body && JSON.stringify(body)
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(JIRA_TIMEOUT_MS)
   });
   const data = await res.json().catch(() => null);
   if (!res.ok) {
@@ -80,30 +87,46 @@ function textToAdf(text) {
 }
 
 // Every board tied to a project, with the configured projects first
-export async function getJiraBoards() {
-  const boards = [];
-  for (let startAt = 0; ; ) {
-    const page = await jiraFetch(`/rest/agile/1.0/board?startAt=${startAt}&maxResults=50`);
-    boards.push(...page.values);
-    startAt += page.values.length;
-    if (page.isLast || page.values.length === 0) break;
-  }
-  const preferred = (process.env.JIRA_PROJECT_KEYS || '').split(',').map(k => k.trim().toUpperCase());
-  const rank = b => (preferred.includes(b.projectKey) ? 0 : 1);
-  return boards
-    .filter(b => b.location?.projectKey)
-    .map(b => ({ id: b.id, name: b.name, type: b.type, projectKey: b.location.projectKey }))
-    .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+export async function getJiraBoards({ fresh = false } = {}) {
+  return boardsCache.get('boards', async () => {
+    const boards = [];
+    for (let startAt = 0; ; ) {
+      const page = await jiraFetch(`/rest/agile/1.0/board?startAt=${startAt}&maxResults=50`);
+      boards.push(...page.values);
+      startAt += page.values.length;
+      if (page.isLast || page.values.length === 0) break;
+    }
+    const preferred = (process.env.JIRA_PROJECT_KEYS || '').split(',').map(k => k.trim().toUpperCase());
+    const rank = b => (preferred.includes(b.projectKey) ? 0 : 1);
+    return boards
+      .filter(b => b.location?.projectKey)
+      .map(b => ({ id: b.id, name: b.name, type: b.type, projectKey: b.location.projectKey }))
+      .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+  }, { fresh });
 }
 
 const PROJECT_KEY_RE = /^[A-Z][A-Z0-9_]*$/;
+const MAX_JIRA_ISSUES = 500;
 
-export async function getJiraIssueTypes(projectKey) {
+export function buildJiraItemsJql(projectKeysCsv) {
+  const keys = (projectKeysCsv || '')
+    .split(',')
+    .map(k => k.trim().toUpperCase())
+    .filter(k => PROJECT_KEY_RE.test(k));
+  const projectClause = keys.length > 0
+    ? ` AND project in (${keys.map(k => `"${k}"`).join(', ')})`
+    : '';
+  return `assignee = currentUser() AND statusCategory != Done${projectClause} ORDER BY updated DESC`;
+}
+
+export async function getJiraIssueTypes(projectKey, { fresh = false } = {}) {
   if (!PROJECT_KEY_RE.test(projectKey)) throw new Error('Invalid project key');
-  const data = await jiraFetch(`/rest/api/3/issue/createmeta/${projectKey}/issuetypes?maxResults=100`);
-  return (data.issueTypes ?? data.values ?? [])
-    .filter(t => !t.subtask)
-    .map(t => ({ id: t.id, name: t.name }));
+  return issueTypesCache.get(projectKey, async () => {
+    const data = await jiraFetch(`/rest/api/3/issue/createmeta/${projectKey}/issuetypes?maxResults=100`);
+    return (data.issueTypes ?? data.values ?? [])
+      .filter(t => !t.subtask)
+      .map(t => ({ id: t.id, name: t.name }));
+  }, { fresh });
 }
 
 let myAccountId = null;
@@ -124,25 +147,19 @@ export async function createJiraIssue({ projectKey, issueTypeId, summary, descri
     ...(assignToMe && { assignee: { accountId: myAccountId } })
   };
   const { key } = await jiraFetch('/rest/api/3/issue', { method: 'POST', body: { fields } });
+  itemsCache.invalidate();
   return { key, url: `https://${jiraConfig().host}/browse/${key}` };
 }
 
 // Full detail for one issue, for handing off to Claude
 export async function getJiraIssueDetail(key) {
-  const { JIRA_HOST, JIRA_EMAIL, JIRA_API_TOKEN } = process.env;
-  if (!JIRA_HOST || !JIRA_EMAIL || !JIRA_API_TOKEN) throw new Error('Jira is not configured');
-
-  const auth = Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64');
+  const { host } = jiraConfig();
   const fields = 'summary,description,issuetype,priority,status,labels,parent,comment';
-  const res = await fetch(`https://${JIRA_HOST}/rest/api/3/issue/${encodeURIComponent(key)}?fields=${fields}`, {
-    headers: { Authorization: `Basic ${auth}`, Accept: 'application/json' }
-  });
-  if (!res.ok) throw new Error(`Jira API error ${res.status} fetching ${key}`);
-  const { fields: f } = await res.json();
+  const { fields: f } = await jiraFetch(`/rest/api/3/issue/${encodeURIComponent(key)}?fields=${fields}`);
 
   return {
     key,
-    url: `https://${JIRA_HOST}/browse/${key}`,
+    url: `https://${host}/browse/${key}`,
     summary: f.summary,
     type: f.issuetype?.name ?? null,
     status: f.status?.name ?? null,
@@ -158,86 +175,81 @@ export async function getJiraIssueDetail(key) {
   };
 }
 
-export async function getJiraItems() {
+export async function getJiraItems({ fresh = false } = {}) {
   const { JIRA_HOST, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_PROJECT_KEYS } = process.env;
   if (!JIRA_HOST || !JIRA_EMAIL || !JIRA_API_TOKEN) return [];
 
-  const auth = Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64');
-  const projectClause = JIRA_PROJECT_KEYS
-    ? ` AND project in (${JIRA_PROJECT_KEYS})`
-    : '';
-  const jql = `assignee = currentUser() AND status not in (Done, Closed, Resolved)${projectClause} ORDER BY updated DESC`;
+  return itemsCache.get('items', async () => {
+    const jql = buildJiraItemsJql(JIRA_PROJECT_KEYS);
+    const fields = 'summary,description,issuetype,priority,status,labels,customfield_10016,updated,created';
+    const issues = [];
+    let nextPageToken = null;
 
-  const url = `https://${JIRA_HOST}/rest/api/3/search/jql?jql=${encodeURIComponent(jql)}&maxResults=50&fields=summary,description,issuetype,priority,status,labels,customfield_10016,updated,created`;
+    while (issues.length < MAX_JIRA_ISSUES) {
+      const remaining = MAX_JIRA_ISSUES - issues.length;
+      const maxResults = Math.min(100, remaining);
+      const tokenParam = nextPageToken ? `&nextPageToken=${encodeURIComponent(nextPageToken)}` : '';
+      const page = await jiraFetch(
+        `/rest/api/3/search/jql?jql=${encodeURIComponent(jql)}&maxResults=${maxResults}&fields=${fields}${tokenParam}`
+      );
+      const batch = page?.issues ?? [];
+      issues.push(...batch);
+      if (page?.isLast || !page?.nextPageToken || batch.length === 0) break;
+      nextPageToken = page.nextPageToken;
+    }
 
-  let res;
-  try {
-    res = await fetch(url, {
-      headers: { Authorization: `Basic ${auth}`, Accept: 'application/json' }
+    let branchesByRepo = {};
+    try {
+      branchesByRepo = await listAllBranchesAcrossRepos({ fresh });
+    } catch {}
+
+    return issues.map(issue => {
+      const points = issue.fields.customfield_10016;
+      let effort = 'medium';
+      if (typeof points === 'number') {
+        effort = points <= 2 ? 'small' : points <= 5 ? 'medium' : 'large';
+      }
+
+      const typeName = (issue.fields.issuetype?.name || '').toLowerCase();
+      const spotlightProject = process.env.JIRA_SPOTLIGHT_PROJECT?.toUpperCase();
+      const projectKey = issue.key.split('-')[0].toUpperCase();
+
+      let category = 'task';
+      if (spotlightProject && projectKey === spotlightProject) {
+        category = spotlightProject.toLowerCase();
+      } else if (typeName.includes('bug')) {
+        category = 'bug';
+      } else if (typeName.includes('doc')) {
+        category = 'docs';
+      }
+
+      const bodyText = adfToText(issue.fields.description).replace(/\s+/g, ' ').trim();
+
+      const suggestedBranch = `${issue.key}-${slugify(issue.fields.summary)}`;
+      const matches = findBranchMatches(issue.key, branchesByRepo);
+      const single = matches.length === 1 ? matches[0] : null;
+
+      return {
+        id: `jira-${issue.key}`,
+        title: `[${issue.key}] ${issue.fields.summary}`,
+        description: bodyText.slice(0, 200),
+        url: `https://${JIRA_HOST}/browse/${issue.key}`,
+        source: 'jira',
+        category,
+        effort,
+        repo: single ? single.repoName : null,
+        repoName: single ? single.repoName : null,
+        branch: single ? single.branch : null,
+        suggestedBranch,
+        branchMatches: matches,
+        projectKey,
+        key: issue.key,
+        subtitle: issue.fields.status?.name,
+        inProgress: issue.fields.status?.statusCategory?.key === 'indeterminate',
+        priority: issue.fields.priority?.name ?? null,
+        createdAt: issue.fields.created,
+        updatedAt: issue.fields.updated
+      };
     });
-  } catch (err) {
-    console.error('Jira fetch error:', err.message);
-    return [];
-  }
-
-  if (!res.ok) {
-    console.error('Jira API error:', res.status);
-    return [];
-  }
-
-  const data = await res.json();
-
-  let branchesByRepo = {};
-  try {
-    branchesByRepo = await listAllBranchesAcrossRepos();
-  } catch {}
-
-  return data.issues.map(issue => {
-    const points = issue.fields.customfield_10016;
-    let effort = 'medium';
-    if (typeof points === 'number') {
-      effort = points <= 2 ? 'small' : points <= 5 ? 'medium' : 'large';
-    }
-
-    const typeName = (issue.fields.issuetype?.name || '').toLowerCase();
-    const spotlightProject = process.env.JIRA_SPOTLIGHT_PROJECT?.toUpperCase();
-    const projectKey = issue.key.split('-')[0].toUpperCase();
-
-    let category = 'task';
-    if (spotlightProject && projectKey === spotlightProject) {
-      category = spotlightProject.toLowerCase();
-    } else if (typeName.includes('bug')) {
-      category = 'bug';
-    } else if (typeName.includes('doc')) {
-      category = 'docs';
-    }
-
-    const bodyText = issue.fields.description?.content?.[0]?.content?.[0]?.text || '';
-
-    const suggestedBranch = `${issue.key}-${slugify(issue.fields.summary)}`;
-    const matches = findBranchMatches(issue.key, branchesByRepo);
-    const single = matches.length === 1 ? matches[0] : null;
-
-    return {
-      id: `jira-${issue.key}`,
-      title: `[${issue.key}] ${issue.fields.summary}`,
-      description: bodyText.slice(0, 200),
-      url: `https://${JIRA_HOST}/browse/${issue.key}`,
-      source: 'jira',
-      category,
-      effort,
-      repo: single ? single.repoName : null,
-      repoName: single ? single.repoName : null,
-      branch: single ? single.branch : null,
-      suggestedBranch,
-      branchMatches: matches,
-      projectKey,
-      key: issue.key,
-      subtitle: issue.fields.status?.name,
-      inProgress: issue.fields.status?.statusCategory?.key === 'indeterminate',
-      priority: issue.fields.priority?.name ?? null,
-      createdAt: issue.fields.created,
-      updatedAt: issue.fields.updated
-    };
-  });
+  }, { fresh });
 }

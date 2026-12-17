@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useMemo, useEffect } from 'react';
 import { ageLabel, isSnoozed } from '../inFlight.js';
 import { priorityRank, waitingSince } from '../urgency.js';
 import ClaudeSessions from './ClaudeSessions.jsx';
@@ -61,6 +61,7 @@ export default function WorkItem({
   const note = annotation?.note || '';
   const pinned = !!annotation?.pinned;
   const snoozed = isSnoozed(annotation);
+  const snoozeChoices = useMemo(() => (snoozed ? [] : snoozeOptions()), [snoozed]);
   const [err, setErr] = useState(null);
   const [localWorktree, setLocalWorktree] = useState(undefined);
 
@@ -75,6 +76,13 @@ export default function WorkItem({
     || pickerOptions[0]?.repoName
     || '';
   const [pickedRepo, setPickedRepo] = useState(defaultPicked);
+
+  // Sync default selection once async /api/repos resolves without clobbering user picks
+  useEffect(() => {
+    if (defaultPicked && (!pickedRepo || !pickerOptions.some(o => o.repoName === pickedRepo))) {
+      setPickedRepo(defaultPicked);
+    }
+  }, [defaultPicked, pickedRepo, pickerOptions]);
 
   const activeWorktree = localWorktree !== undefined ? localWorktree : worktree;
 
@@ -245,7 +253,7 @@ export default function WorkItem({
               aria-label="Snooze"
             >
               <option value="">Snooze…</option>
-              {snoozeOptions().map(o => <option key={o.label} value={o.until}>{o.label}</option>)}
+              {snoozeChoices.map(o => <option key={o.label} value={o.until}>{o.label}</option>)}
             </select>
           )}
           {!editingNote && (
